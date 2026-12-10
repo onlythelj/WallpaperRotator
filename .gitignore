@@ -1,0 +1,7 @@
+cache/
+secrets.json
+config.json
+state.json
+app.log
+*.download
+*.tmp
