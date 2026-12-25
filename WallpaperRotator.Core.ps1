@@ -396,22 +396,6 @@ function Format-TimeLeft {
     return '{0:00}:{1:00}' -f $Left.Minutes, $Left.Seconds
 }
 
-function Clear-OldCache {
-    param([string]$ExcludePath, [int]$MaxFiles = 60, [long]$MaxTotalBytes = 800MB)
-    $files = @(Get-ChildItem -LiteralPath $script:CacheDir -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Extension -ne '.download' } | Sort-Object LastWriteTime -Descending)
-    $kept = 0
-    $total = [long]0
-    foreach ($file in $files) {
-        $kept++
-        $total += $file.Length
-        if ($file.FullName -eq $ExcludePath) { continue }
-        if ($kept -gt $MaxFiles -or $total -gt $MaxTotalBytes) {
-            Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
-        }
-    }
-}
-
 function Get-FriendlyRequestError {
     param($Exception, [string]$Provider)
     $status = $null

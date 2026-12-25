@@ -461,7 +461,6 @@ function Complete-WallpaperApply {
         $script:Recent = @(@($Item.Key) + $script:Recent | Select-Object -Unique | Select-Object -First 80)
         Save-RecentState
         Invoke-TrackingAsync $Item
-        Clear-OldCache -ExcludePath $File
         if ($Item.Provider -eq 'unsplash') {
             $lblState.Text = 'Wallpaper set: {0} × {1} · Photo by {2} on Unsplash · {3} monitor(s)' -f $Item.Width, $Item.Height, $Item.Author, $monitorCount
         } else {
