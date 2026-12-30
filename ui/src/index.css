@@ -1,0 +1,320 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:is(.dark *));
+
+:root {
+  color-scheme: light;
+  --background: #f4f6fa;
+  --panel: #ffffff;
+  --card: #ffffff;
+  --field: #f6f8fc;
+  --field-hover: #eef1f8;
+  --foreground: #141821;
+  --muted: #626b7d;
+  --border: #e2e6ef;
+  --accent: #3b6ef5;
+  --accent-hover: #2f60e0;
+  --accent-foreground: #ffffff;
+  --accent-soft: #e8efff;
+  --destructive: #d94f4f;
+  --success: #1f9d68;
+  --warning: #b47a12;
+  --popover: #ffffff;
+  --ring: #3b6ef5;
+  --window-border-outer: #2e394b;
+  --window-border-inner: #ffffff;
+  --window-border-idle: #b9c2d2;
+}
+
+.dark {
+  color-scheme: dark;
+  --background: #0b0e13;
+  --panel: #11151d;
+  --card: #131823;
+  --field: #0e131b;
+  --field-hover: #182030;
+  --foreground: #e8ecf4;
+  --muted: #8a93a6;
+  --border: #222a38;
+  --accent: #5b8cff;
+  --accent-hover: #6f9bff;
+  --accent-foreground: #ffffff;
+  --accent-soft: #1b2740;
+  --destructive: #f06a6a;
+  --success: #46c08a;
+  --warning: #e7b04b;
+  --popover: #151b26;
+  --ring: #5b8cff;
+  --window-border-outer: #000000;
+  --window-border-inner: #9db0d6;
+  --window-border-idle: #323c4f;
+}
+
+@theme inline {
+  --font-sans:
+    "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC",
+    system-ui, sans-serif;
+  --color-background: var(--background);
+  --color-panel: var(--panel);
+  --color-card: var(--card);
+  --color-field: var(--field);
+  --color-field-hover: var(--field-hover);
+  --color-foreground: var(--foreground);
+  --color-muted: var(--muted);
+  --color-border: var(--border);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent-soft: var(--accent-soft);
+  --color-destructive: var(--destructive);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-popover: var(--popover);
+  --color-ring: var(--ring);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  overflow: hidden;
+  background-color: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  user-select: none;
+  cursor: default;
+}
+
+input,
+textarea {
+  user-select: text;
+}
+
+::selection {
+  background: color-mix(in oklab, var(--accent) 35%, transparent);
+}
+
+* {
+  border-color: var(--border);
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: color-mix(in oklab, var(--muted) 32%, transparent);
+  border: 3px solid transparent;
+  border-radius: 999px;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in oklab, var(--muted) 52%, transparent);
+  border: 3px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* Two-tone 2px frame while active, single muted 1px line when the window is inactive. */
+.wr-window-frame {
+  position: absolute;
+  inset: 0;
+  z-index: 100;
+  pointer-events: none;
+  box-shadow:
+    inset 0 0 0 1px var(--window-border-outer),
+    inset 0 0 0 2px var(--window-border-inner);
+  transition: box-shadow 140ms ease;
+}
+
+.wr-window-frame[data-active="false"] {
+  box-shadow:
+    inset 0 0 0 1px var(--window-border-idle),
+    inset 0 0 0 2px transparent;
+}
+
+.wr-hero-glow {
+  background: radial-gradient(
+    60% 200px at 50% 0%,
+    color-mix(in oklab, var(--accent) 9%, transparent),
+    transparent 72%
+  );
+}
+
+.wr-skeleton {
+  background: var(--field);
+  animation: wr-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes wr-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.5;
+  }
+}
+
+.wr-overlay[data-state="open"] {
+  animation: wr-fade-in 140ms ease-out;
+}
+
+.wr-overlay[data-state="closed"] {
+  animation: wr-fade-out 110ms ease-in;
+}
+
+.wr-dialog {
+  transform: translate(-50%, -50%);
+}
+
+.wr-dialog[data-state="open"] {
+  animation: wr-dialog-in 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.wr-dialog[data-state="closed"] {
+  animation: wr-dialog-out 130ms ease-in;
+}
+
+.wr-lightbox {
+  transform: translate(-50%, -50%);
+}
+
+.wr-lightbox[data-state="open"] {
+  animation: wr-lightbox-in 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.wr-lightbox[data-state="closed"] {
+  animation: wr-lightbox-out 130ms ease-in;
+}
+
+@keyframes wr-lightbox-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -48%) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+}
+
+@keyframes wr-lightbox-out {
+  from {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate(-50%, -48%) scale(0.98);
+  }
+}
+
+.wr-context-menu {
+  animation: wr-menu-in 120ms cubic-bezier(0.16, 1, 0.3, 1);
+  transform-origin: top left;
+}
+
+@keyframes wr-menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(-2px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.wr-select[data-state="open"] {
+  animation: wr-select-in 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.wr-select[data-state="closed"] {
+  animation: wr-select-out 100ms ease-in;
+}
+
+@keyframes wr-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes wr-fade-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes wr-dialog-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -47%) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+}
+
+@keyframes wr-dialog-out {
+  from {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate(-50%, -48%) scale(0.97);
+  }
+}
+
+@keyframes wr-select-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes wr-select-out {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

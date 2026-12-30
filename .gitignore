@@ -5,3 +5,5 @@ state.json
 app.log
 *.download
 *.tmp
+WallpaperRotator.exe
+.screenshots/

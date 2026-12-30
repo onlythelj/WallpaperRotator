@@ -37,28 +37,35 @@ try {
   "apikey": "fake-wallhaven-key",
   "unsplashkey": "fake-unsplash-key",
   "purity": "100",
-  "category": "111"
+  "category": "111",
+  "usquality": "85",
+  "uscolor": "blue"
 }
 '@
     [IO.File]::WriteAllText((Join-Path $testRoot 'config.json'), $oldConfig)
-    [IO.File]::WriteAllText((Join-Path $testRoot 'state.json'), '{"recent":["abc123"]}')
+    [IO.File]::WriteAllText((Join-Path $testRoot 'state.json'), '{"recent":["abc123","unsplash:photo1","wallhaven:keep1"]}')
     [IO.File]::WriteAllText((Join-Path $testRoot 'cache\wallhaven-abc123.jpg'), 'placeholder')
 
     Initialize-WallpaperCore -Root $testRoot
     Assert-Equal $script:Config.keyword 'forest' 'Existing non-secret settings survive migration'
     Assert-Equal $script:Config.minutes 90 'Interval survives migration'
     Assert-Equal $script:Secrets.wallhaven 'fake-wallhaven-key' 'Wallhaven key migrates in memory'
-    Assert-Equal $script:Secrets.unsplash 'fake-unsplash-key' 'Unsplash key migrates in memory'
+    Assert-True (-not $script:Secrets.ContainsKey('unsplash')) 'No Unsplash secret is kept in memory'
     $newConfigText = Get-Content -LiteralPath $script:ConfigPath -Raw
     Assert-True ($newConfigText -notmatch 'fake-wallhaven-key|fake-unsplash-key|apikey|unsplashkey') 'Plaintext keys are removed from config'
+    Assert-True ($newConfigText -notmatch '"source"|usquality|uscolor') 'Removed Unsplash settings are dropped from config'
     $secretText = Get-Content -LiteralPath $script:SecretsPath -Raw
     Assert-True ($secretText -notmatch 'fake-wallhaven-key|fake-unsplash-key') 'Secret store contains no plaintext keys'
-    Assert-Equal $script:Recent[0] 'wallhaven:abc123' 'Recent IDs migrate with provider prefix'
+    Assert-True ($secretText -notmatch '(?i)unsplash') 'Secret store has no Unsplash entry'
+    Assert-Equal $script:Recent[0] 'wallhaven:abc123' 'Recent IDs migrate with wallhaven prefix'
+    Assert-True ($script:Recent -notcontains 'unsplash:photo1') 'Legacy Unsplash history is dropped'
+    Assert-True ($script:Recent -contains 'wallhaven:keep1') 'Existing Wallhaven history is kept'
+    $newStateText = Get-Content -LiteralPath $script:StatePath -Raw
+    Assert-True ($newStateText -notmatch 'unsplash') 'Unsplash history is removed from state file'
 
     $options = @{
-        keyword = 'mountain lake'; source = 'wallhaven'; category = '111'; purity = '100'
-        minres = '2560x1440'; ratio = '16x9'; uscontent = 'high'; uscolor = ''
-        ussize = '1920'; usquality = '85'
+        keyword = 'mountain lake'; category = '111'; purity = '100'
+        minres = '2560x1440'; ratio = '16x9'
     }
     $wallhaven = Get-WallhavenRequest -Options $options -Mode Random
     Assert-True ($wallhaven.Uri -match 'q=mountain%20lake') 'Wallhaven keyword is URL encoded'
@@ -68,52 +75,16 @@ try {
     Assert-True ($wallhaven.Uri -notmatch 'fake-wallhaven-key') 'Wallhaven key is not placed in the URL'
     Assert-True ($wallhaven.Headers.ContainsKey('X-API-Key')) 'Wallhaven key uses the API header'
 
-    $unsplashOptions = $options.Clone()
-    $unsplashOptions.source = 'unsplash'
-    $unsplashOptions.uscolor = 'blue'
-    $unsplashSearch = Get-UnsplashRequest -Options $unsplashOptions -Mode Search
-    Assert-True ($unsplashSearch.Uri.StartsWith('https://api.unsplash.com/search/photos?')) 'Unsplash keyword search uses search endpoint'
-    Assert-True ($unsplashSearch.Uri -match 'color=blue') 'Unsplash color filter is mapped'
-    Assert-True ($unsplashSearch.Uri -match 'orientation=landscape') 'Unsplash landscape filter is mapped'
-    $unsplashOptions.uscolor = ''
-    $unsplashRandom = Get-UnsplashRequest -Options $unsplashOptions -Mode Random
-    Assert-True ($unsplashRandom.Uri.StartsWith('https://api.unsplash.com/photos/random?')) 'Unsplash random mode uses random endpoint'
-    Assert-True ($unsplashRandom.Uri -match 'query=mountain%20lake') 'Unsplash random mode preserves keyword'
-    $unsplashOptions.keyword = ''
-    $unsplashOptions.uscolor = 'blue'
-    Assert-Throws { Get-UnsplashRequest -Options $unsplashOptions -Mode Search } 'Unsplash color filter requires keyword'
-
     $wallhavenItem = ConvertFrom-WallhavenData ([pscustomobject]@{
         id = 'abc123'; dimension_x = 3840; dimension_y = 2160; path = 'https://w.wallhaven.cc/full/ab/wallhaven-abc123.png'
         url = 'https://wallhaven.cc/w/abc123'; file_size = 1234; thumbs = [pscustomobject]@{ large = 'https://th.wallhaven.cc/lg/ab/abc123.jpg' }
     })
-    Assert-Equal $wallhavenItem.Key 'wallhaven:abc123' 'Wallhaven item has provider-qualified key'
+    Assert-Equal $wallhavenItem.Key 'wallhaven:abc123' 'Wallhaven item has a qualified key'
     Assert-Equal $wallhavenItem.Width 3840 'Wallhaven dimensions are normalized'
 
-    $unsplashItem = ConvertFrom-UnsplashData ([pscustomobject]@{
-        id = 'photo1'; width = 6000; height = 4000
-        urls = [pscustomobject]@{ raw = 'https://images.unsplash.com/photo-1?ixid=keep-me'; small = 'https://images.unsplash.com/photo-1?w=400' }
-        links = [pscustomobject]@{ html = 'https://unsplash.com/photos/photo1'; download_location = 'https://api.unsplash.com/photos/photo1/download' }
-        user = [pscustomobject]@{ name = 'Example Photographer' }
-    })
-    Assert-Equal $unsplashItem.Key 'unsplash:photo1' 'Unsplash item has provider-qualified key'
-    $smallItem = $unsplashItem.PSObject.Copy()
-    $smallItem.Width = 1920
-    $smallItem.Height = 1080
-    $unsplashOptions.minres = '2560x1440'
-    $filtered = @(Select-UnsplashResults -Items @($unsplashItem, $smallItem) -Options $unsplashOptions)
-    Assert-Equal $filtered.Count 1 'Unsplash local resolution filter removes small originals'
-    Assert-Equal $filtered[0].Id 'photo1' 'Unsplash local resolution filter keeps large originals'
-
-    $download = Get-DownloadInfo -Item $unsplashItem -Options @{ ussize = '1920'; usquality = '85' }
-    Assert-True ($download.Url -match 'ixid=keep-me') 'Unsplash ixid is preserved'
-    Assert-True ($download.Url -match 'w=1920') 'Unsplash output width is mapped'
-    Assert-True ($download.Url -match 'q=85') 'Unsplash output quality is mapped'
-    Assert-True ($download.Url -match 'fit=max') 'Unsplash fit mode is mapped'
-    $download4k = Get-DownloadInfo -Item $unsplashItem -Options @{ ussize = '3840'; usquality = '100' }
-    Assert-True ($download.FileName -ne $download4k.FileName) 'Unsplash cache key changes with output settings'
-    $wallDownload = Get-DownloadInfo -Item $wallhavenItem -Options @{}
-    Assert-True ($wallDownload.FileName.EndsWith('.png')) 'Wallhaven original extension is preserved'
+    $wallDownload = Get-DownloadInfo -Item $wallhavenItem
+    Assert-Equal $wallDownload.Url 'https://w.wallhaven.cc/full/ab/wallhaven-abc123.png' 'Wallhaven downloads the original image URL'
+    Assert-Equal $wallDownload.FileName 'wallhaven-abc123.png' 'Wallhaven cache filename keeps the original extension'
 
     Assert-Equal (Format-TimeLeft ([timespan]::FromMinutes(90))) '01:30:00' 'Countdown keeps hours above 59 minutes'
     Assert-Equal (Format-TimeLeft ([timespan]::FromHours(90))) '3d 18:00:00' 'Countdown rolls hours into days'

@@ -62,24 +62,12 @@ function Save-Secrets {
     $payload = [ordered]@{
         version   = 1
         wallhaven = Protect-ApiKey $script:Secrets.wallhaven
-        unsplash  = Protect-ApiKey $script:Secrets.unsplash
     }
     Write-AtomicTextFile -Path $script:SecretsPath -Content ($payload | ConvertTo-Json)
 }
 
 function Save-RecentState {
     Write-AtomicTextFile -Path $script:StatePath -Content (@{ recent = $script:Recent } | ConvertTo-Json -Depth 3)
-}
-
-function Get-Resolution {
-    param([string]$Text)
-    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
-    $match = [regex]::Match($Text, '^\s*(\d+)\s*x\s*(\d+)\s*$')
-    if (-not $match.Success) { return $null }
-    return [pscustomobject]@{
-        Width  = [int]$match.Groups[1].Value
-        Height = [int]$match.Groups[2].Value
-    }
 }
 
 function Initialize-WallpaperCore {
@@ -94,19 +82,14 @@ function Initialize-WallpaperCore {
     New-Item -ItemType Directory -Force -Path $script:CacheDir | Out-Null
 
     $defaults = [ordered]@{
-        keyword   = ''
-        source    = 'wallhaven'
-        category  = '111'
-        purity    = '100'
-        minutes   = 30
-        position  = 4
-        auto      = $true
-        minres    = '1920x1080'
-        ratio     = '16x9'
-        ussize    = '1920'
-        usquality = '85'
-        uscontent = 'high'
-        uscolor   = ''
+        keyword  = ''
+        category = '111'
+        purity   = '100'
+        minutes  = 30
+        position = 4
+        auto     = $true
+        minres   = '1920x1080'
+        ratio    = '16x9'
     }
     $script:Config = [ordered]@{}
     foreach ($key in $defaults.Keys) { $script:Config[$key] = $defaults[$key] }
@@ -123,31 +106,23 @@ function Initialize-WallpaperCore {
         }
     }
 
-    if ($script:Config.source -notin @('wallhaven', 'unsplash')) { $script:Config.source = 'wallhaven' }
     if ($script:Config.category -notin @('111', '100', '010', '001')) { $script:Config.category = '111' }
     if ($script:Config.purity -notin @('100', '110', '111')) { $script:Config.purity = '100' }
     if ($script:Config.minres -notin @('', '1920x1080', '2560x1440', '3840x2160')) { $script:Config.minres = '1920x1080' }
     if ($script:Config.ratio -notin @('', '16x9', '16x10', '21x9')) { $script:Config.ratio = '16x9' }
-    if ([string]$script:Config.ussize -notin @('0', '1920', '2560', '3840')) { $script:Config.ussize = '1920' }
-    if ([string]$script:Config.usquality -notin @('75', '85', '100')) { $script:Config.usquality = '85' }
-    if ($script:Config.uscontent -notin @('low', 'high')) { $script:Config.uscontent = 'high' }
-    if ($script:Config.uscolor -notin @('', 'black_and_white', 'black', 'white', 'yellow', 'orange', 'red', 'purple', 'magenta', 'green', 'teal', 'blue')) { $script:Config.uscolor = '' }
     try { $script:Config.minutes = [math]::Min(1440, [math]::Max(1, [int]$script:Config.minutes)) } catch { $script:Config.minutes = 30 }
     try { $script:Config.position = [math]::Min(5, [math]::Max(0, [int]$script:Config.position)) } catch { $script:Config.position = 4 }
     $parsedAuto = $true
     if (-not [bool]::TryParse([string]$script:Config.auto, [ref]$parsedAuto)) { $parsedAuto = $true }
     $script:Config.auto = $parsedAuto
     $script:Config.keyword = ([string]$script:Config.keyword).Trim()
-    $script:Config.ussize = [string]$script:Config.ussize
-    $script:Config.usquality = [string]$script:Config.usquality
 
-    $script:Secrets = @{ wallhaven = ''; unsplash = '' }
+    $script:Secrets = @{ wallhaven = '' }
     $secretsLoaded = $false
     if (Test-Path -LiteralPath $script:SecretsPath) {
         try {
             $stored = Get-Content -LiteralPath $script:SecretsPath -Raw -Encoding UTF8 | ConvertFrom-Json
             $script:Secrets.wallhaven = Unprotect-ApiKey ([string]$stored.wallhaven)
-            $script:Secrets.unsplash = Unprotect-ApiKey ([string]$stored.unsplash)
             $secretsLoaded = $true
         } catch {
             Write-AppLog ('Secret store load failed. ' + $_.Exception.Message)
@@ -163,13 +138,10 @@ function Initialize-WallpaperCore {
             $migrateConfig = $true
             $migrateSecrets = $true
         }
-        if ($saved.PSObject.Properties.Name -contains 'unsplashkey') {
-            if (-not $script:Secrets.unsplash -and $saved.unsplashkey) { $script:Secrets.unsplash = [string]$saved.unsplashkey }
-            $migrateConfig = $true
-            $migrateSecrets = $true
-        }
+        # A leftover plaintext Unsplash key is dropped when the config is rewritten.
+        if ($saved.PSObject.Properties.Name -contains 'unsplashkey') { $migrateConfig = $true }
     }
-    if ($migrateSecrets -or (-not $secretsLoaded -and ($script:Secrets.wallhaven -or $script:Secrets.unsplash))) { Save-Secrets }
+    if ($migrateSecrets -or (-not $secretsLoaded -and $script:Secrets.wallhaven)) { Save-Secrets }
     if ($migrateConfig) { Save-Config }
 
     $script:Recent = @()
@@ -177,21 +149,14 @@ function Initialize-WallpaperCore {
     if (Test-Path -LiteralPath $script:StatePath) {
         try {
             $entries = @((Get-Content -LiteralPath $script:StatePath -Raw -Encoding UTF8 | ConvertFrom-Json).recent)
-            $cacheNames = @(Get-ChildItem -LiteralPath $script:CacheDir -File | Select-Object -ExpandProperty Name)
             foreach ($entry in $entries) {
                 $id = [string]$entry
                 if (-not $id) { continue }
                 if ($id.Contains(':')) {
-                    $script:Recent += $id
+                    if ($id.StartsWith('wallhaven:')) { $script:Recent += $id } else { $recentMigrated = $true }
                     continue
                 }
-                $providers = @()
-                foreach ($provider in @('wallhaven', 'unsplash')) {
-                    $pattern = '^{0}-{1}(?:-|\.|$)' -f $provider, [regex]::Escape($id)
-                    if ($cacheNames | Where-Object { $_ -match $pattern } | Select-Object -First 1) { $providers += $provider }
-                }
-                if (-not $providers.Count) { $providers = @([string]$script:Config.source) }
-                foreach ($provider in $providers) { $script:Recent += ('{0}:{1}' -f $provider, $id) }
+                $script:Recent += ('wallhaven:{0}' -f $id)
                 $recentMigrated = $true
             }
             $script:Recent = @($script:Recent | Select-Object -Unique | Select-Object -First 80)
@@ -229,65 +194,9 @@ function Get-WallhavenRequest {
     $headers = @{ 'User-Agent' = 'WallpaperRotator/2.0' }
     if ($script:Secrets.wallhaven) { $headers['X-API-Key'] = $script:Secrets.wallhaven }
     return @{
-        Provider = 'wallhaven'
         Uri      = 'https://wallhaven.cc/api/v1/search?' + (New-QueryString $parameters)
         Headers  = $headers
-        Shape    = 'data'
-        Mode     = $Mode
     }
-}
-
-function Get-UnsplashRequest {
-    param($Options, [ValidateSet('Search', 'Random')][string]$Mode = 'Search')
-    if (-not $script:Secrets.unsplash) { throw 'Unsplash needs an Access Key. Open API key to add one.' }
-    $keyword = ([string]$Options.keyword).Trim()
-    $color = [string]$Options.uscolor
-    if ($color -and -not $keyword) { throw 'Unsplash color filtering needs a keyword. Enter a keyword or choose Any color.' }
-
-    $headers = @{
-        'User-Agent'    = 'WallpaperRotator/2.0'
-        'Authorization' = 'Client-ID ' + $script:Secrets.unsplash
-        'Accept-Version' = 'v1'
-    }
-    $useSearchEndpoint = ($Mode -eq 'Search' -and $keyword) -or ($Mode -eq 'Random' -and $color)
-    if ($useSearchEndpoint) {
-        $parameters = [ordered]@{
-            query          = $keyword
-            per_page       = 24
-            orientation    = 'landscape'
-            content_filter = [string]$Options.uscontent
-            order_by       = 'relevant'
-        }
-        if ($color) { $parameters.color = $color }
-        if ($Mode -eq 'Random') { $parameters.page = Get-Random -Minimum 1 -Maximum 4 }
-        return @{
-            Provider = 'unsplash'
-            Uri      = 'https://api.unsplash.com/search/photos?' + (New-QueryString $parameters)
-            Headers  = $headers
-            Shape    = 'results'
-            Mode     = $Mode
-        }
-    }
-
-    $parameters = [ordered]@{
-        count          = 24
-        orientation    = 'landscape'
-        content_filter = [string]$Options.uscontent
-    }
-    if ($keyword) { $parameters.query = $keyword }
-    return @{
-        Provider = 'unsplash'
-        Uri      = 'https://api.unsplash.com/photos/random?' + (New-QueryString $parameters)
-        Headers  = $headers
-        Shape    = 'array'
-        Mode     = $Mode
-    }
-}
-
-function Get-SourceRequest {
-    param($Options, [ValidateSet('Search', 'Random')][string]$Mode = 'Search')
-    if ($Options.source -eq 'unsplash') { return Get-UnsplashRequest -Options $Options -Mode $Mode }
-    return Get-WallhavenRequest -Options $Options -Mode $Mode
 }
 
 function ConvertFrom-WallhavenData {
@@ -295,69 +204,21 @@ function ConvertFrom-WallhavenData {
     foreach ($item in @($Data)) {
         if (-not $item.id) { continue }
         [pscustomobject]@{
-            Key       = 'wallhaven:' + [string]$item.id
-            Provider  = 'wallhaven'
-            Id        = [string]$item.id
-            Width     = [int]$item.dimension_x
-            Height    = [int]$item.dimension_y
+            Key        = 'wallhaven:' + [string]$item.id
+            Id         = [string]$item.id
+            Width      = [int]$item.dimension_x
+            Height     = [int]$item.dimension_y
             PreviewUrl = [string]$item.thumbs.large
-            ImageUrl  = [string]$item.path
-            PageUrl   = [string]$item.url
-            Author    = [string]$item.uploader.username
-            TrackUrl  = ''
-            FileSize  = [long]$item.file_size
+            ImageUrl   = [string]$item.path
+            PageUrl    = [string]$item.url
+            FileSize   = [long]$item.file_size
         }
     }
-}
-
-function ConvertFrom-UnsplashData {
-    param($Data)
-    foreach ($item in @($Data)) {
-        if (-not $item.id) { continue }
-        [pscustomobject]@{
-            Key       = 'unsplash:' + [string]$item.id
-            Provider  = 'unsplash'
-            Id        = [string]$item.id
-            Width     = [int]$item.width
-            Height    = [int]$item.height
-            PreviewUrl = [string]$item.urls.small
-            ImageUrl  = [string]$item.urls.raw
-            PageUrl   = [string]$item.links.html
-            Author    = [string]$item.user.name
-            TrackUrl  = [string]$item.links.download_location
-            FileSize  = 0
-        }
-    }
-}
-
-function Select-UnsplashResults {
-    param($Items, $Options)
-    $minimum = Get-Resolution ([string]$Options.minres)
-    if (-not $minimum) { return @($Items) }
-    return @($Items | Where-Object { $_.Width -ge $minimum.Width -and $_.Height -ge $minimum.Height })
 }
 
 function Get-DownloadInfo {
-    param($Item, $Options)
+    param($Item)
     $safeId = [regex]::Replace([string]$Item.Id, '[^A-Za-z0-9_-]', '_')
-    if ($Item.Provider -eq 'unsplash') {
-        $size = [string]$Options.ussize
-        $quality = [string]$Options.usquality
-        $parameters = [ordered]@{ fm = 'jpg'; q = $quality }
-        $variant = 'original'
-        if ($size -ne '0') {
-            $parameters.w = $size
-            $parameters.fit = 'max'
-            $variant = 'w' + $size + '-fitmax'
-        }
-        $separator = if ([string]$Item.ImageUrl -match '\?') { '&' } else { '?' }
-        return @{
-            Url      = [string]$Item.ImageUrl + $separator + (New-QueryString $parameters)
-            FileName = 'unsplash-{0}-{1}-q{2}.jpg' -f $safeId, $variant, $quality
-            Headers  = @{ 'User-Agent' = 'WallpaperRotator/2.0' }
-        }
-    }
-
     $fromUrl = [uri]$Item.ImageUrl
     $extension = [IO.Path]::GetExtension($fromUrl.AbsolutePath).ToLowerInvariant()
     if ($extension -notin @('.jpg', '.jpeg', '.png')) { $extension = '.jpg' }
@@ -479,20 +340,4 @@ function Invoke-JsonAsync {
         & $OnSuccess $response $context
     }.GetNewClosure()
     Invoke-HttpBytesAsync -Uri $Uri -Headers $Headers -Context $Context -TimeoutSec $TimeoutSec -OnSuccess $success -OnError $OnError
-}
-
-function Invoke-TrackingAsync {
-    param($Item)
-    if ($Item.Provider -ne 'unsplash' -or -not $Item.TrackUrl) { return }
-    $headers = @{
-        'User-Agent'    = 'WallpaperRotator/2.0'
-        'Authorization' = 'Client-ID ' + $script:Secrets.unsplash
-        'Accept-Version' = 'v1'
-    }
-    Invoke-JsonAsync -Uri $Item.TrackUrl -Headers $headers -TimeoutSec 15 -OnSuccess {
-        param($response)
-    } -OnError {
-        param($error)
-        Write-AppLog ('Unsplash download tracking failed. ' + (Get-FriendlyRequestError $error 'Unsplash'))
-    }
 }

@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = 'Stop'
+﻿param([switch]$SmokeTest)
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -9,19 +9,31 @@ Add-Type -AssemblyName System.Net.Http
 
 # Only one instance may own the timers, settings, and wallpaper downloads.
 $createdNew = $false
-$script:AppMutex = [Threading.Mutex]::new($true, 'Local\WallpaperRotator.SingleInstance', [ref]$createdNew)
+$mutexName = if ($SmokeTest) { 'Local\WallpaperRotator.SingleInstance.Smoke' } else { 'Local\WallpaperRotator.SingleInstance' }
+$script:AppMutex = [Threading.Mutex]::new($true, $mutexName, [ref]$createdNew)
 if (-not $createdNew) {
-    [Windows.Forms.MessageBox]::Show('Wallpaper Rotator is already running. Check the system tray.', 'Wallpaper Rotator', 'OK', 'Information') | Out-Null
-    exit
+    if (-not $SmokeTest) {
+        [Windows.Forms.MessageBox]::Show('Wallpaper Rotator is already running. Check the system tray.', 'Wallpaper Rotator', 'OK', 'Information') | Out-Null
+    }
+    exit 1
+}
+
+function Stop-Startup {
+    param([string]$Message)
+    if ($SmokeTest) {
+        [Console]::Out.WriteLine('SMOKE_FAIL ' + $Message)
+    } else {
+        [Windows.Forms.MessageBox]::Show($Message, 'Wallpaper Rotator', 'OK', 'Error') | Out-Null
+    }
+    $script:AppMutex.ReleaseMutex()
+    $script:AppMutex.Dispose()
+    exit 1
 }
 
 try {
     Initialize-WallpaperCore -Root $PSScriptRoot
 } catch {
-    [Windows.Forms.MessageBox]::Show('Wallpaper Rotator could not start. ' + $_.Exception.Message, 'Wallpaper Rotator', 'OK', 'Error') | Out-Null
-    $script:AppMutex.ReleaseMutex()
-    $script:AppMutex.Dispose()
-    exit
+    Stop-Startup ('Wallpaper Rotator could not start. ' + $_.Exception.Message)
 }
 
 # Complete IDesktopWallpaper declaration through SetPosition. COM interface order matters.
@@ -83,281 +95,256 @@ public static class DesktopWall
 }
 '@
 
+# Frameless window: keeps taskbar label and edge resizing, drops the native title bar.
+Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @'
+using System;
+using System.Drawing;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+public class FramelessForm : Form
+{
+    private const int WM_NCHITTEST = 0x0084;
+    private const int WM_GETMINMAXINFO = 0x0024;
+    private const int HTCLIENT = 1;
+    private const int HTLEFT = 10;
+    private const int HTRIGHT = 11;
+    private const int HTTOP = 12;
+    private const int HTTOPLEFT = 13;
+    private const int HTTOPRIGHT = 14;
+    private const int HTBOTTOM = 15;
+    private const int HTBOTTOMLEFT = 16;
+    private const int HTBOTTOMRIGHT = 17;
+    private const uint MONITOR_DEFAULTTONEAREST = 2;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT { public int X; public int Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MINMAXINFO
+    {
+        public POINT ptReserved;
+        public POINT ptMaxSize;
+        public POINT ptMaxPosition;
+        public POINT ptMinTrackSize;
+        public POINT ptMaxTrackSize;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MONITORINFO
+    {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public int dwFlags;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr handle, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
+
+    public int ResizeBorder { get; set; }
+
+    public FramelessForm()
+    {
+        ResizeBorder = 6;
+        FormBorderStyle = FormBorderStyle.None;
+        Padding = Padding.Empty;
+    }
+
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            CreateParams cp = base.CreateParams;
+            // Without these styles a borderless window cannot be minimized by clicking
+            // its active taskbar button, and the taskbar treats it as non-minimizable.
+            cp.Style |= 0x00010000; // WS_MAXIMIZEBOX
+            cp.Style |= 0x00020000; // WS_MINIMIZEBOX
+            cp.Style |= 0x00080000; // WS_SYSMENU
+            return cp;
+        }
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WM_GETMINMAXINFO)
+        {
+            base.WndProc(ref m);
+            MINMAXINFO mmi = (MINMAXINFO)Marshal.PtrToStructure(m.LParam, typeof(MINMAXINFO));
+            IntPtr monitor = MonitorFromWindow(this.Handle, MONITOR_DEFAULTTONEAREST);
+            if (monitor != IntPtr.Zero)
+            {
+                MONITORINFO info = new MONITORINFO();
+                info.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+                if (GetMonitorInfo(monitor, ref info))
+                {
+                    mmi.ptMaxPosition.X = info.rcWork.Left - info.rcMonitor.Left;
+                    mmi.ptMaxPosition.Y = info.rcWork.Top - info.rcMonitor.Top;
+                    mmi.ptMaxSize.X = info.rcWork.Right - info.rcWork.Left;
+                    mmi.ptMaxSize.Y = info.rcWork.Bottom - info.rcWork.Top;
+                    Marshal.StructureToPtr(mmi, m.LParam, true);
+                }
+            }
+            return;
+        }
+
+        if (m.Msg == WM_NCHITTEST)
+        {
+            base.WndProc(ref m);
+            if (m.Result.ToInt32() == HTCLIENT && this.WindowState != FormWindowState.Maximized)
+            {
+                Point cursor = this.PointToClient(Cursor.Position);
+                int edge = this.ResizeBorder;
+                int width = this.ClientSize.Width;
+                int height = this.ClientSize.Height;
+                bool left = cursor.X <= edge;
+                bool right = cursor.X >= width - edge;
+                bool top = cursor.Y <= edge;
+                bool bottom = cursor.Y >= height - edge;
+                if (top && left) { m.Result = (IntPtr)HTTOPLEFT; return; }
+                if (top && right) { m.Result = (IntPtr)HTTOPRIGHT; return; }
+                if (bottom && left) { m.Result = (IntPtr)HTBOTTOMLEFT; return; }
+                if (bottom && right) { m.Result = (IntPtr)HTBOTTOMRIGHT; return; }
+                if (left) { m.Result = (IntPtr)HTLEFT; return; }
+                if (right) { m.Result = (IntPtr)HTRIGHT; return; }
+                if (top) { m.Result = (IntPtr)HTTOP; return; }
+                if (bottom) { m.Result = (IntPtr)HTBOTTOM; return; }
+            }
+            return;
+        }
+
+        base.WndProc(ref m);
+    }
+}
+
+public static class WindowDrag
+{
+    [DllImport("user32.dll")]
+    private static extern bool ReleaseCapture();
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int cmd);
+
+    public static void BeginDrag(IntPtr handle)
+    {
+        ReleaseCapture();
+        SendMessage(handle, 0xA1, (IntPtr)2, IntPtr.Zero);
+    }
+
+    public static void ForceShow(IntPtr handle)
+    {
+        ShowWindow(handle, 5);
+    }
+}
+'@
+
+$script:WebViewLib = Join-Path $PSScriptRoot 'lib\webview2'
+try {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class NativeLoader {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern IntPtr LoadLibrary(string path);
+}
+'@
+    if ([NativeLoader]::LoadLibrary((Join-Path $script:WebViewLib 'WebView2Loader.dll')) -eq [IntPtr]::Zero) {
+        throw 'WebView2Loader.dll could not be loaded.'
+    }
+    Add-Type -Path (Join-Path $script:WebViewLib 'Microsoft.Web.WebView2.Core.dll')
+    Add-Type -Path (Join-Path $script:WebViewLib 'Microsoft.Web.WebView2.WinForms.dll')
+} catch {
+    Stop-Startup ('WebView2 runtime files are missing or could not be loaded. ' + $_.Exception.Message)
+}
+
 $script:Exiting = $false
 $script:IsSearching = $false
 $script:IsApplying = $false
+$script:ApplyingId = $null
 $script:SearchVersion = 0
-$script:ThumbVersion = 0
+$script:PreviewVersion = 0
 $script:CurrentItems = @()
+$script:ItemsById = @{}
 $script:AutoOn = [bool]$script:Config.auto
 $script:NextAt = [datetime]::Now.AddMinutes([int]$script:Config.minutes)
-$script:SourceCodes = @('wallhaven', 'unsplash')
-$script:CatCodes = @('111', '100', '010', '001')
-$script:PurityCodes = @('100', '110', '111')
-$script:MinResCodes = @('', '1920x1080', '2560x1440', '3840x2160')
-$script:RatioCodes = @('', '16x9', '16x10', '21x9')
-$script:SizeCodes = @('0', '1920', '2560', '3840')
-$script:QualCodes = @('75', '85', '100')
-$script:ContentCodes = @('high', 'low')
-$script:ColorCodes = @('', 'black_and_white', 'black', 'white', 'yellow', 'orange', 'red', 'purple', 'magenta', 'green', 'teal', 'blue')
+$script:UiReady = $false
+$script:UiCore = $null
+$script:WebView = $null
+$script:SmokeOk = $false
 
-$script:Colors = @{
-    Window = [Drawing.Color]::FromArgb(20, 22, 27)
-    Panel  = [Drawing.Color]::FromArgb(29, 32, 39)
-    Card   = [Drawing.Color]::FromArgb(35, 39, 47)
-    Image  = [Drawing.Color]::FromArgb(15, 17, 21)
-    Text   = [Drawing.Color]::FromArgb(235, 237, 242)
-    Muted  = [Drawing.Color]::FromArgb(158, 165, 179)
-    Accent = [Drawing.Color]::FromArgb(76, 126, 255)
-    Error  = [Drawing.Color]::FromArgb(88, 42, 48)
+function Get-EpochMs {
+    param([datetime]$Value)
+    return [DateTimeOffset]::new($Value).ToUnixTimeMilliseconds()
 }
 
-function New-DarkButton {
-    param([string]$Text, [int]$Width = 90, [switch]$Primary)
-    $button = New-Object Windows.Forms.Button
-    $button.Text = $Text
-    $button.Width = $Width
-    $button.Height = 30
-    $button.FlatStyle = 'Flat'
-    $button.FlatAppearance.BorderSize = 0
-    $button.BackColor = if ($Primary) { $script:Colors.Accent } else { [Drawing.Color]::FromArgb(50, 55, 65) }
-    $button.ForeColor = $script:Colors.Text
-    $button.FlatAppearance.MouseOverBackColor = if ($Primary) { [Drawing.Color]::FromArgb(94, 141, 255) } else { [Drawing.Color]::FromArgb(65, 72, 85) }
-    $button.Cursor = 'Hand'
-    $button.Margin = [Windows.Forms.Padding]::new(0, 0, 8, 0)
-    return $button
-}
-
-function New-UiLabel {
-    param([string]$Text)
-    $label = New-Object Windows.Forms.Label
-    $label.Text = $Text
-    $label.AutoSize = $true
-    $label.ForeColor = $script:Colors.Muted
-    $label.Margin = [Windows.Forms.Padding]::new(0, 7, 7, 0)
-    return $label
-}
-
-function New-ComboBox {
-    param([int]$Width, [string[]]$Items)
-    $combo = New-Object Windows.Forms.ComboBox
-    $combo.DropDownStyle = 'DropDownList'
-    $combo.Width = $Width
-    $combo.Margin = [Windows.Forms.Padding]::new(0, 0, 8, 0)
-    [void]$combo.Items.AddRange($Items)
-    return $combo
-}
-
-function Set-ComboValue {
-    param($Combo, [string[]]$Codes, [string]$Value, [int]$Fallback = 0)
-    $index = [array]::IndexOf($Codes, $Value)
-    if ($index -lt 0) { $index = $Fallback }
-    $Combo.SelectedIndex = $index
-}
-
-function Enable-FlowDoubleBuffer {
-    param($Control)
-    $property = $Control.GetType().GetProperty('DoubleBuffered', [Reflection.BindingFlags]'Instance,NonPublic')
-    if ($property) { $property.SetValue($Control, $true, $null) }
-}
-
-$form = New-Object Windows.Forms.Form
-$form.Text = 'Wallpaper Rotator'
-$form.ClientSize = [Drawing.Size]::new(1180, 760)
-$form.MinimumSize = [Drawing.Size]::new(1060, 660)
-$form.StartPosition = 'CenterScreen'
-$form.BackColor = $script:Colors.Window
-$form.ForeColor = $script:Colors.Text
-$form.Font = [Drawing.Font]::new('Segoe UI', 9)
-
-$header = New-Object Windows.Forms.Panel
-$header.Dock = 'Top'
-$header.Height = 62
-$header.BackColor = $script:Colors.Panel
-
-$title = New-Object Windows.Forms.Label
-$title.Text = 'Wallpaper Rotator'
-$title.Font = [Drawing.Font]::new('Segoe UI Semibold', 15)
-$title.ForeColor = $script:Colors.Text
-$title.AutoSize = $true
-$title.Location = [Drawing.Point]::new(16, 8)
-
-$lblCapabilities = New-Object Windows.Forms.Label
-$lblCapabilities.AutoSize = $true
-$lblCapabilities.ForeColor = $script:Colors.Muted
-$lblCapabilities.Location = [Drawing.Point]::new(19, 39)
-$lblCapabilities.Font = [Drawing.Font]::new('Segoe UI', 8)
-[void]$header.Controls.Add($title)
-[void]$header.Controls.Add($lblCapabilities)
-
-$searchBar = New-Object Windows.Forms.FlowLayoutPanel
-$searchBar.Dock = 'Top'
-$searchBar.Height = 48
-$searchBar.WrapContents = $false
-$searchBar.AutoScroll = $true
-$searchBar.BackColor = $script:Colors.Panel
-$searchBar.Padding = [Windows.Forms.Padding]::new(16, 8, 8, 4)
-
-$optionBar = New-Object Windows.Forms.FlowLayoutPanel
-$optionBar.Dock = 'Top'
-$optionBar.Height = 48
-$optionBar.WrapContents = $false
-$optionBar.AutoScroll = $true
-$optionBar.BackColor = $script:Colors.Panel
-$optionBar.Padding = [Windows.Forms.Padding]::new(16, 5, 8, 4)
-
-$txtQuery = New-Object Windows.Forms.TextBox
-$txtQuery.Width = 210
-$txtQuery.Text = [string]$script:Config.keyword
-$txtQuery.Margin = [Windows.Forms.Padding]::new(0, 3, 10, 0)
-
-$cmbSource = New-ComboBox 118 @('Wallhaven', 'Unsplash')
-Set-ComboValue $cmbSource $script:SourceCodes ([string]$script:Config.source)
-$cmbCat = New-ComboBox 100 @('Any category', 'General', 'Anime', 'People')
-Set-ComboValue $cmbCat $script:CatCodes ([string]$script:Config.category)
-$cmbPurity = New-ComboBox 132 @('SFW', 'SFW + Sketchy', 'All (NSFW)')
-Set-ComboValue $cmbPurity $script:PurityCodes ([string]$script:Config.purity)
-$cmbUsColor = New-ComboBox 130 @('Any color', 'Black & white', 'Black', 'White', 'Yellow', 'Orange', 'Red', 'Purple', 'Magenta', 'Green', 'Teal', 'Blue')
-Set-ComboValue $cmbUsColor $script:ColorCodes ([string]$script:Config.uscolor)
-$cmbUsContent = New-ComboBox 126 @('Content: High', 'Content: Low')
-Set-ComboValue $cmbUsContent $script:ContentCodes ([string]$script:Config.uscontent)
-
-$btnSearch = New-DarkButton 'Search' 78 -Primary
-$btnRandom = New-DarkButton 'Random batch' 106
-$btnSearch.Margin.Top = 0
-$btnRandom.Margin.Top = 0
-$searchBar.Controls.AddRange(@(
-    (New-UiLabel 'Keyword'), $txtQuery, $cmbSource, $cmbCat, $cmbPurity,
-    $cmbUsColor, $cmbUsContent, $btnSearch, $btnRandom
-))
-
-$cmbMinRes = New-ComboBox 136 @('Min: Any', 'Min: 1080p', 'Min: 1440p', 'Min: 4K')
-Set-ComboValue $cmbMinRes $script:MinResCodes ([string]$script:Config.minres)
-$cmbRatio = New-ComboBox 102 @('Any ratio', '16:9', '16:10', '21:9')
-Set-ComboValue $cmbRatio $script:RatioCodes ([string]$script:Config.ratio)
-$cmbUsSize = New-ComboBox 146 @('Original size', '1920 px wide', '2560 px wide', '3840 px wide')
-Set-ComboValue $cmbUsSize $script:SizeCodes ([string]$script:Config.ussize)
-$cmbUsQual = New-ComboBox 112 @('Quality: 75', 'Quality: 85', 'Quality: 100')
-Set-ComboValue $cmbUsQual $script:QualCodes ([string]$script:Config.usquality)
-
-$numMin = New-Object Windows.Forms.NumericUpDown
-$numMin.Minimum = 1
-$numMin.Maximum = 1440
-$numMin.Width = 58
-$numMin.Value = [decimal][int]$script:Config.minutes
-$numMin.Margin = [Windows.Forms.Padding]::new(0, 0, 5, 0)
-$btnApply = New-DarkButton 'Apply' 62
-$btnNext = New-DarkButton 'Next now' 82
-$btnKey = New-DarkButton 'API key' 72
-$chkAuto = New-Object Windows.Forms.CheckBox
-$chkAuto.Text = 'Auto rotate'
-$chkAuto.AutoSize = $true
-$chkAuto.Checked = $script:AutoOn
-$chkAuto.ForeColor = $script:Colors.Text
-$chkAuto.Margin = [Windows.Forms.Padding]::new(3, 7, 4, 0)
-$optionBar.Controls.AddRange(@(
-    $cmbMinRes, $cmbRatio, $cmbUsSize, $cmbUsQual, (New-UiLabel 'Rotate every'),
-    $numMin, (New-UiLabel 'min'), $btnApply, $btnNext, $btnKey, $chkAuto
-))
-
-$flow = New-Object Windows.Forms.FlowLayoutPanel
-$flow.Dock = 'Fill'
-$flow.AutoScroll = $true
-$flow.BackColor = $script:Colors.Window
-$flow.Padding = [Windows.Forms.Padding]::new(10)
-Enable-FlowDoubleBuffer $flow
-
-$status = New-Object Windows.Forms.StatusStrip
-$status.SizingGrip = $false
-$status.BackColor = $script:Colors.Panel
-$lblState = New-Object Windows.Forms.ToolStripStatusLabel
-$lblState.Text = 'Ready'
-$lblState.Spring = $true
-$lblState.TextAlign = 'MiddleLeft'
-$lblState.ForeColor = $script:Colors.Text
-$progress = New-Object Windows.Forms.ToolStripProgressBar
-$progress.Style = 'Marquee'
-$progress.MarqueeAnimationSpeed = 25
-$progress.Width = 90
-$progress.Visible = $false
-$lblNext = New-Object Windows.Forms.ToolStripStatusLabel
-$lblNext.ForeColor = $script:Colors.Muted
-[void]$status.Items.Add($lblState)
-[void]$status.Items.Add($progress)
-[void]$status.Items.Add($lblNext)
-
-$form.Controls.Add($flow)
-$form.Controls.Add($optionBar)
-$form.Controls.Add($searchBar)
-$form.Controls.Add($header)
-$form.Controls.Add($status)
-
-$tips = New-Object Windows.Forms.ToolTip
-$tips.SetToolTip($cmbMinRes, 'Wallhaven filters on the website. Unsplash filters returned photos locally.')
-$tips.SetToolTip($cmbRatio, 'Wallhaven aspect-ratio filter. Unsplash uses landscape orientation.')
-$tips.SetToolTip($cmbUsSize, 'Unsplash output width. fit=max never enlarges a smaller original.')
-$tips.SetToolTip($cmbUsQual, 'Unsplash JPEG compression quality, not a photographic-quality filter.')
-$tips.SetToolTip($cmbUsColor, 'Unsplash color filtering requires a keyword.')
-$tips.SetToolTip($txtQuery, 'Enter a tag or keyword. Press Enter to search.')
-
-$autoTimer = New-Object Windows.Forms.Timer
-$autoTimer.Interval = [int]$script:Config.minutes * 60000
-$tickTimer = New-Object Windows.Forms.Timer
-$tickTimer.Interval = 1000
-
-$tray = New-Object Windows.Forms.NotifyIcon
-$tray.Icon = [Drawing.SystemIcons]::Application
-$tray.Text = 'Wallpaper Rotator'
-$tray.Visible = $true
-$menu = New-Object Windows.Forms.ContextMenuStrip
-$miShow = $menu.Items.Add('Open')
-$miNext = $menu.Items.Add('Next wallpaper')
-$miPause = $menu.Items.Add('Stop auto rotate')
-$miExit = $menu.Items.Add('Exit')
-$tray.ContextMenuStrip = $menu
-if (-not $script:AutoOn) { $miPause.Text = 'Start auto rotate' }
-
-function Update-InteractionState {
-    $busy = $script:IsSearching -or $script:IsApplying
-    foreach ($control in @($btnSearch, $btnRandom, $btnNext, $btnApply, $btnKey, $cmbSource)) {
-        $control.Enabled = -not $busy
-    }
-    $miNext.Enabled = -not $busy
-    $flow.Enabled = -not $busy
-    $progress.Visible = $busy
-}
-
-function Update-ProviderUi {
-    $wallhaven = $script:SourceCodes[$cmbSource.SelectedIndex] -eq 'wallhaven'
-    $cmbCat.Visible = $wallhaven
-    $cmbPurity.Visible = $wallhaven
-    $cmbRatio.Visible = $wallhaven
-    $cmbUsColor.Visible = -not $wallhaven
-    $cmbUsContent.Visible = -not $wallhaven
-    $cmbUsSize.Visible = -not $wallhaven
-    $cmbUsQual.Visible = -not $wallhaven
-    if ($wallhaven) {
-        $lblCapabilities.Text = 'Wallhaven  ·  Website-side resolution and ratio filters  ·  Original image downloads'
-        $form.Text = 'Wallpaper Rotator — Wallhaven'
-    } else {
-        $lblCapabilities.Text = 'Unsplash  ·  Keyword and color search  ·  Local minimum-resolution filter  ·  Resizable downloads'
-        $form.Text = 'Wallpaper Rotator — Unsplash'
+function Send-UiMessage {
+    param([hashtable]$Message)
+    if (-not $script:UiCore -or -not $script:UiReady) { return $false }
+    try {
+        $script:UiCore.PostWebMessageAsJson(($Message | ConvertTo-Json -Depth 6 -Compress))
+        return $true
+    } catch {
+        Write-AppLog ('UI message failed. ' + $_.Exception.Message)
+        return $false
     }
 }
 
-function Save-UiConfig {
-    $script:Config.keyword = $txtQuery.Text.Trim()
-    $script:Config.source = $script:SourceCodes[$cmbSource.SelectedIndex]
-    $script:Config.category = $script:CatCodes[$cmbCat.SelectedIndex]
-    $script:Config.purity = $script:PurityCodes[$cmbPurity.SelectedIndex]
-    $script:Config.minres = $script:MinResCodes[$cmbMinRes.SelectedIndex]
-    $script:Config.ratio = $script:RatioCodes[$cmbRatio.SelectedIndex]
-    $script:Config.ussize = $script:SizeCodes[$cmbUsSize.SelectedIndex]
-    $script:Config.usquality = $script:QualCodes[$cmbUsQual.SelectedIndex]
-    $script:Config.uscontent = $script:ContentCodes[$cmbUsContent.SelectedIndex]
-    $script:Config.uscolor = $script:ColorCodes[$cmbUsColor.SelectedIndex]
-    $script:Config.minutes = [int]$numMin.Value
-    $script:Config.auto = [bool]$chkAuto.Checked
+function Send-State {
+    $state = @{
+        type  = 'state'
+        state = @{
+            config = @{
+                keyword  = [string]$script:Config.keyword
+                category = [string]$script:Config.category
+                purity   = [string]$script:Config.purity
+                minres   = [string]$script:Config.minres
+                ratio    = [string]$script:Config.ratio
+                minutes  = [int]$script:Config.minutes
+                auto     = [bool]$script:AutoOn
+            }
+            hasKey = [bool]$script:Secrets.wallhaven
+            nextAt = Get-EpochMs $script:NextAt
+        }
+    }
+    [void](Send-UiMessage $state)
+}
+
+function Send-Status {
+    param([ValidateSet('info', 'success', 'error')][string]$Level, [string]$Text)
+    [void](Send-UiMessage @{ type = 'status'; level = $Level; message = $Text })
+}
+
+function Send-WindowState {
+    [void](Send-UiMessage @{
+        type = 'windowState'
+        maximized = ($form.WindowState -eq 'Maximized')
+        active = [bool]$script:WindowActive
+    })
+}
+
+function Update-FiltersFromUi {
+    param($Payload)
+    if (-not $Payload) { return }
+    $keyword = ([string]$Payload.keyword).Trim()
+    if ($keyword.Length -gt 120) { $keyword = $keyword.Substring(0, 120) }
+    $script:Config.keyword = $keyword
+    $category = [string]$Payload.category
+    if ($category -in @('111', '100', '010', '001')) { $script:Config.category = $category }
+    $purity = [string]$Payload.purity
+    if ($purity -in @('100', '110', '111')) { $script:Config.purity = $purity }
+    $minres = [string]$Payload.minres
+    if ($minres -in @('', '1920x1080', '2560x1440', '3840x2160')) { $script:Config.minres = $minres }
+    $ratio = [string]$Payload.ratio
+    if ($ratio -in @('', '16x9', '16x10', '21x9')) { $script:Config.ratio = $ratio }
     Save-Config
 }
 
@@ -368,135 +355,219 @@ function Reset-AutoClock {
     if ($script:AutoOn -and -not $script:Exiting) { $autoTimer.Start() }
 }
 
-function Clear-Grid {
-    $script:ThumbVersion++
-    foreach ($holder in @($flow.Controls)) {
-        foreach ($control in @($holder.Controls)) {
-            if ($control -is [Windows.Forms.PictureBox] -and $control.Image) {
-                $control.Image.Dispose()
-                $control.Image = $null
-            }
+function Start-Search {
+    param([ValidateSet('search', 'random')][string]$Mode = 'search', [switch]$ForAuto)
+    if ($script:IsSearching -or $script:IsApplying -or $script:Exiting) {
+        if ($ForAuto) { Reset-AutoClock }
+        return
+    }
+    try {
+        if (([string]$script:Config.purity).EndsWith('1') -and -not $script:Secrets.wallhaven) {
+            throw 'NSFW 结果需要 Wallhaven API key，请先填写 API key 或选择 SFW / SFW + Sketchy。'
         }
-        $holder.Dispose()
+        $request = Get-WallhavenRequest -Options $script:Config -Mode $Mode
+    } catch {
+        Send-Status -Level error -Text $_.Exception.Message
+        if ($ForAuto) { Reset-AutoClock }
+        return
     }
-    $flow.Controls.Clear()
-}
 
-function Add-ThumbItem {
-    param($Item)
-    $version = $script:ThumbVersion
-    $holder = New-Object Windows.Forms.Panel
-    $holder.Size = [Drawing.Size]::new(282, 194)
-    $holder.Margin = [Windows.Forms.Padding]::new(6)
-    $holder.BackColor = $script:Colors.Card
-    $holder.Cursor = 'Hand'
-    $holder.Tag = $Item
+    $script:IsSearching = $true
+    $script:SearchVersion++
+    $version = $script:SearchVersion
+    [void](Send-UiMessage @{ type = 'searchStart'; mode = $Mode; forAuto = [bool]$ForAuto })
+    $prefix = if ($ForAuto) { '自动轮换' } elseif ($Mode -eq 'random') { '随机批次' } else { '搜索' }
+    Send-Status -Level info -Text ($prefix + '：正在连接 wallhaven…')
 
-    $pic = New-Object Windows.Forms.PictureBox
-    $pic.Size = [Drawing.Size]::new(274, 150)
-    $pic.Location = [Drawing.Point]::new(4, 4)
-    $pic.SizeMode = 'Zoom'
-    $pic.BackColor = $script:Colors.Image
-    $pic.Cursor = 'Hand'
-    $pic.Tag = $Item
-
-    $caption = New-Object Windows.Forms.Label
-    $sourceText = if ($Item.Provider -eq 'unsplash' -and $Item.Author) { $Item.Author } else { $Item.Id }
-    $caption.Text = '{0} × {1}  ·  {2}' -f $Item.Width, $Item.Height, $sourceText
-    $caption.Size = [Drawing.Size]::new(274, 32)
-    $caption.Location = [Drawing.Point]::new(6, 158)
-    $caption.ForeColor = $script:Colors.Muted
-    $caption.Cursor = 'Hand'
-    $caption.Tag = $Item
-
-    $handler = {
-        param($sender, $eventArgs)
-        if (-not $script:IsSearching -and -not $script:IsApplying) { Start-WallpaperApply -Item $sender.Tag -IsAuto $false }
-    }
-    $holder.add_Click($handler)
-    $pic.add_Click($handler)
-    $caption.add_Click($handler)
-    $tips.SetToolTip($pic, 'Click to download and apply this wallpaper.')
-    $tips.SetToolTip($caption, $Item.PageUrl)
-
-    [void]$holder.Controls.Add($pic)
-    [void]$holder.Controls.Add($caption)
-    [void]$flow.Controls.Add($holder)
-
-    $asyncContext = @{ Version = $version; Pic = $pic; Tips = $tips }
-    Invoke-HttpBytesAsync -Uri $Item.PreviewUrl -Headers @{ 'User-Agent' = 'WallpaperRotator/2.0' } -Context $asyncContext -TimeoutSec 20 -OnSuccess {
-        param($bytes, $context)
+    $asyncContext = @{ Version = $version; Mode = $Mode; ForAuto = [bool]$ForAuto; Prefix = $prefix }
+    Invoke-JsonAsync -Uri $request.Uri -Headers $request.Headers -Context $asyncContext -TimeoutSec 25 -OnSuccess {
+        param($response, $context)
         $version = $context.Version
-        $pic = $context.Pic
-        $tips = $context.Tips
-        if ($script:Exiting -or $version -ne $script:ThumbVersion -or $pic.IsDisposed) { return }
-        $stream = $null
-        $image = $null
+        $Mode = $context.Mode
+        $ForAuto = $context.ForAuto
+        $prefix = $context.Prefix
+        if ($script:Exiting -or $version -ne $script:SearchVersion) { return }
         try {
-            $stream = [IO.MemoryStream]::new($bytes, $false)
-            $image = [Drawing.Image]::FromStream($stream)
-            $bitmap = [Drawing.Bitmap]::new($image)
-            if ($pic.Image) { $pic.Image.Dispose() }
-            $pic.Image = $bitmap
+            $items = @(ConvertFrom-WallhavenData $response.data)
+            if ($ForAuto) {
+                $script:IsSearching = $false
+                if (-not $items.Count) { throw '没有符合当前筛选条件的壁纸。' }
+                $fresh = @($items | Where-Object { $script:Recent -notcontains $_.Key })
+                if (-not $fresh.Count) { $fresh = $items }
+                $pick = @($fresh) | Get-Random
+                Start-WallpaperApply -Item $pick -IsAuto $true
+                return
+            }
+            $script:CurrentItems = $items
+            $script:ItemsById = @{}
+            $uiItems = [System.Collections.Generic.List[object]]::new()
+            foreach ($item in $items) {
+                $script:ItemsById[[string]$item.Id] = $item
+                $uiItems.Add(@{
+                        id         = [string]$item.Id
+                        width      = [int]$item.Width
+                        height     = [int]$item.Height
+                        previewUrl = [string]$item.PreviewUrl
+                        imageUrl   = [string]$item.ImageUrl
+                        pageUrl    = [string]$item.PageUrl
+                    })
+            }
+            [void](Send-UiMessage @{ type = 'results'; mode = $Mode; items = @($uiItems.ToArray()) })
+            if (-not $items.Count) {
+                Send-Status -Level info -Text '没有符合当前筛选条件的壁纸。'
+            } else {
+                Send-Status -Level success -Text ('找到 {0} 张壁纸 · wallhaven · 点击缩略图设为壁纸' -f $items.Count)
+            }
+        } catch {
+            Write-AppLog ('Search processing failed. ' + $_.Exception.Message)
+            $script:IsSearching = $false
+            [void](Send-UiMessage @{ type = 'searchFailed'; message = [string]$_.Exception.Message })
+            Send-Status -Level error -Text ($prefix + '失败：' + $_.Exception.Message)
         } finally {
-            if ($image) { $image.Dispose() }
-            if ($stream) { $stream.Dispose() }
+            if ($script:IsSearching) { $script:IsSearching = $false }
         }
     } -OnError {
         param($error, $context)
         $version = $context.Version
-        $pic = $context.Pic
-        $tips = $context.Tips
-        if (-not $pic.IsDisposed -and $version -eq $script:ThumbVersion) {
-            $pic.BackColor = $script:Colors.Error
-            $tips.SetToolTip($pic, 'Thumbnail could not be loaded. The full image can still be applied.')
-        }
+        $ForAuto = $context.ForAuto
+        $prefix = $context.Prefix
+        if ($script:Exiting -or $version -ne $script:SearchVersion) { return }
+        $message = Get-FriendlyRequestError $error 'Wallhaven'
+        Write-AppLog ('Search failed. ' + $message)
+        $script:IsSearching = $false
+        [void](Send-UiMessage @{ type = 'searchFailed'; message = $message })
+        Send-Status -Level error -Text ($prefix + '失败：' + $message)
+        if ($ForAuto) { Reset-AutoClock }
     }
 }
 
 function Complete-WallpaperApply {
-    param($Item, $File, [bool]$IsAuto)
+    param($Item, [string]$File, [bool]$IsAuto)
     try {
         $monitorCount = [DesktopWall]::SetAll($File, [int]$script:Config.position)
         $script:Recent = @(@($Item.Key) + $script:Recent | Select-Object -Unique | Select-Object -First 80)
         Save-RecentState
-        Invoke-TrackingAsync $Item
-        if ($Item.Provider -eq 'unsplash') {
-            $lblState.Text = 'Wallpaper set: {0} × {1} · Photo by {2} on Unsplash · {3} monitor(s)' -f $Item.Width, $Item.Height, $Item.Author, $monitorCount
-        } else {
-            $lblState.Text = 'Wallpaper set: {0} · {1} × {2} · {3} monitor(s)' -f $Item.Id, $Item.Width, $Item.Height, $monitorCount
-        }
+        $script:IsApplying = $false
+        $script:ApplyingId = $null
+        Reset-AutoClock
+        $summary = '{0} × {1} · {2} 台显示器' -f $Item.Width, $Item.Height, $monitorCount
+        [void](Send-UiMessage @{ type = 'applied'; id = [string]$Item.Id; message = $summary; auto = [bool]$IsAuto })
+        Send-Status -Level success -Text ('已设为壁纸：{0} · {1}' -f $Item.Id, $summary)
+        Send-State
     } catch {
         Write-AppLog ('Wallpaper apply failed. ' + $_.Exception.Message)
-        $lblState.Text = 'Failed to set wallpaper: ' + $_.Exception.Message
-    } finally {
         $script:IsApplying = $false
-        Update-InteractionState
+        $script:ApplyingId = $null
         Reset-AutoClock
+        [void](Send-UiMessage @{ type = 'applyFailed'; message = [string]$_.Exception.Message })
+        Send-Status -Level error -Text ('设置壁纸失败：' + $_.Exception.Message)
+        Send-State
     }
 }
 
 function Fail-WallpaperApply {
-    param($Item, $Error, [bool]$IsAuto, [string]$TempFile)
+    param($Item, $Failure, [bool]$IsAuto, [string]$TempFile)
     if ($TempFile -and (Test-Path -LiteralPath $TempFile)) { Remove-Item -LiteralPath $TempFile -Force -ErrorAction SilentlyContinue }
-    $message = Get-FriendlyRequestError $Error $Item.Provider
+    $message = Get-FriendlyRequestError $Failure 'Wallhaven'
     Write-AppLog ('Wallpaper download failed. ' + $message)
-    $prefix = if ($IsAuto) { 'Auto rotate failed' } else { 'Download failed' }
-    $lblState.Text = $prefix + ': ' + $message
     $script:IsApplying = $false
-    Update-InteractionState
+    $script:ApplyingId = $null
     Reset-AutoClock
+    [void](Send-UiMessage @{ type = 'applyFailed'; message = $message })
+    $prefix = if ($IsAuto) { '自动轮换失败' } else { '下载失败' }
+    Send-Status -Level error -Text ($prefix + '：' + $message)
+    Send-State
+}
+
+function Send-PreviewReady {
+    param([string]$Id, [string]$File)
+    $name = [uri]::EscapeDataString([IO.Path]::GetFileName($File))
+    $stamp = [IO.File]::GetLastWriteTimeUtc($File).Ticks
+    [void](Send-UiMessage @{ type = 'previewReady'; id = $Id; url = ('https://cache.wallpaperrotator.local/{0}?v={1}' -f $name, $stamp) })
+}
+
+function Send-PreviewFailed {
+    param([string]$Id, [string]$Message)
+    [void](Send-UiMessage @{ type = 'previewFailed'; id = $Id; message = $Message })
+}
+
+# Previews are downloaded by the host (same HTTP stack and cache as "set as wallpaper")
+# and served to the page from the local cache virtual host, so they do not depend on
+# the WebView2 network path to the image CDN. Cached originals are reused as-is.
+function Start-Preview {
+    param([string]$Id)
+    $script:PreviewVersion++
+    $version = $script:PreviewVersion
+    if (-not $script:ItemsById.ContainsKey($Id)) {
+        Send-PreviewFailed -Id $Id -Message '这张壁纸已不在当前结果中，请重新搜索。'
+        return
+    }
+    $item = $script:ItemsById[$Id]
+    $info = Get-DownloadInfo -Item $item
+    $file = Join-Path $script:CacheDir $info.FileName
+    if (Test-ImageFile $file) {
+        Send-PreviewReady -Id $Id -File $file
+        return
+    }
+    if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+
+    $temp = '{0}.{1}.preview' -f $file, [guid]::NewGuid().ToString('N')
+    Send-Status -Level info -Text ('正在下载原图 {0}（{1} × {2}）…' -f $Id, $item.Width, $item.Height)
+    $context = @{ Id = $Id; File = $file; Temp = $temp; Version = $version }
+    Invoke-HttpBytesAsync -Uri $info.Url -Headers $info.Headers -Context $context -TimeoutSec 120 -OnSuccess {
+        param($bytes, $context)
+        if ($script:Exiting) { return }
+        $itemId = $context.Id
+        $file = $context.File
+        $temp = $context.Temp
+        $version = $context.Version
+        try {
+            [IO.File]::WriteAllBytes($temp, $bytes)
+            if (-not (Test-ImageFile $temp)) { throw 'The downloaded data is not a readable image.' }
+            Move-Item -LiteralPath $temp -Destination $file -Force
+            if ($version -eq $script:PreviewVersion) { Send-PreviewReady -Id $itemId -File $file }
+        } catch {
+            # Another download (for example "set as wallpaper") may have filled the same cache entry.
+            $cacheReady = Test-ImageFile $file
+            if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
+            if ($cacheReady) {
+                if ($version -eq $script:PreviewVersion) { Send-PreviewReady -Id $itemId -File $file }
+            } elseif ($version -eq $script:PreviewVersion) {
+                $message = Get-FriendlyRequestError $_.Exception 'Wallhaven'
+                Write-AppLog ('Preview failed (' + $itemId + '). ' + $message)
+                Send-PreviewFailed -Id $itemId -Message $message
+            }
+        }
+    } -OnError {
+        param($error, $context)
+        if ($script:Exiting) { return }
+        $itemId = $context.Id
+        $file = $context.File
+        $temp = $context.Temp
+        $version = $context.Version
+        if (Test-ImageFile $file) {
+            if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
+            if ($version -eq $script:PreviewVersion) { Send-PreviewReady -Id $itemId -File $file }
+            return
+        }
+        if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
+        if ($version -eq $script:PreviewVersion) {
+            $message = Get-FriendlyRequestError $error 'Wallhaven'
+            Write-AppLog ('Preview failed (' + $itemId + '). ' + $message)
+            Send-PreviewFailed -Id $itemId -Message $message
+        }
+    }
 }
 
 function Start-WallpaperApply {
     param($Item, [bool]$IsAuto)
     if ($script:IsApplying -or $script:Exiting) { return }
     $script:IsApplying = $true
-    Update-InteractionState
+    $script:ApplyingId = [string]$Item.Id
     $autoTimer.Stop()
-    $info = Get-DownloadInfo -Item $Item -Options $script:Config
+    $info = Get-DownloadInfo -Item $Item
     $file = Join-Path $script:CacheDir $info.FileName
-    $temp = ''
+    [void](Send-UiMessage @{ type = 'applyStart'; id = [string]$Item.Id; auto = [bool]$IsAuto })
 
     if (Test-ImageFile $file) {
         (Get-Item -LiteralPath $file).LastWriteTime = [datetime]::Now
@@ -506,7 +577,7 @@ function Start-WallpaperApply {
     if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
 
     $temp = '{0}.{1}.download' -f $file, [guid]::NewGuid().ToString('N')
-    $lblState.Text = 'Downloading {0} ({1} × {2})…' -f $Item.Id, $Item.Width, $Item.Height
+    Send-Status -Level info -Text ('正在下载 {0}（{1} × {2}）…' -f $Item.Id, $Item.Width, $Item.Height)
     $asyncContext = @{ Item = $Item; File = $file; Temp = $temp; IsAuto = $IsAuto }
     Invoke-HttpBytesAsync -Uri $info.Url -Headers $info.Headers -Context $asyncContext -TimeoutSec 90 -OnSuccess {
         param($bytes, $context)
@@ -521,7 +592,13 @@ function Start-WallpaperApply {
             Move-Item -LiteralPath $temp -Destination $file -Force
             Complete-WallpaperApply -Item $Item -File $file -IsAuto $IsAuto
         } catch {
-            Fail-WallpaperApply -Item $Item -Error $_.Exception -IsAuto $IsAuto -TempFile $temp
+            # A preview download may have filled the same cache entry first.
+            if (Test-ImageFile $file) {
+                if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
+                Complete-WallpaperApply -Item $Item -File $file -IsAuto $IsAuto
+            } else {
+                Fail-WallpaperApply -Item $Item -Failure $_.Exception -IsAuto $IsAuto -TempFile $temp
+            }
         }
     } -OnError {
         param($error, $context)
@@ -529,222 +606,315 @@ function Start-WallpaperApply {
         $temp = $context.Temp
         $IsAuto = $context.IsAuto
         if ($script:Exiting) { return }
-        Fail-WallpaperApply -Item $Item -Error $error -IsAuto $IsAuto -TempFile $temp
+        Fail-WallpaperApply -Item $Item -Failure $error -IsAuto $IsAuto -TempFile $temp
     }
 }
 
-function Start-Search {
-    param([ValidateSet('Search', 'Random')][string]$Mode = 'Search', [switch]$ForAuto)
-    if ($script:IsSearching -or $script:IsApplying -or $script:Exiting) {
-        if ($ForAuto) { Reset-AutoClock }
-        return
-    }
+function Handle-UiMessageJson {
+    param([string]$Json)
     try {
-        Save-UiConfig
-        if ($script:Config.source -eq 'wallhaven' -and ([string]$script:Config.purity).EndsWith('1') -and -not $script:Secrets.wallhaven) {
-            throw 'NSFW results need a Wallhaven API key. Open API key or choose SFW / SFW + Sketchy.'
-        }
-        $request = Get-SourceRequest -Options $script:Config -Mode $Mode
+        $message = $Json | ConvertFrom-Json
     } catch {
-        $lblState.Text = $_.Exception.Message
-        if ($ForAuto) { Reset-AutoClock }
+        Write-AppLog 'UI message was not valid JSON.'
         return
     }
-
-    $script:IsSearching = $true
-    $script:SearchVersion++
-    $version = $script:SearchVersion
-    Update-InteractionState
-    $prefix = if ($ForAuto) { 'Auto rotate' } elseif ($Mode -eq 'Random') { 'Random batch' } else { 'Search' }
-    $lblState.Text = $prefix + ': contacting ' + $request.Provider + '…'
-
-    $asyncContext = @{ Request = $request; Version = $version; Prefix = $prefix; ForAuto = [bool]$ForAuto }
-    Invoke-JsonAsync -Uri $request.Uri -Headers $request.Headers -Context $asyncContext -TimeoutSec 25 -OnSuccess {
-        param($response, $context)
-        $request = $context.Request
-        $version = $context.Version
-        $prefix = $context.Prefix
-        $ForAuto = $context.ForAuto
-        if ($script:Exiting -or $version -ne $script:SearchVersion) { return }
-        try {
-            if ($request.Provider -eq 'wallhaven') {
-                $items = @(ConvertFrom-WallhavenData $response.data)
-            } else {
-                $data = if ($request.Shape -eq 'results') { $response.results } else { @($response) }
-                $items = @(ConvertFrom-UnsplashData $data)
-                $beforeFilter = $items.Count
-                $items = @(Select-UnsplashResults -Items $items -Options $script:Config)
-            }
-
-            if ($ForAuto) {
-                $script:IsSearching = $false
-                Update-InteractionState
-                if (-not $items.Count) { throw 'No photos matched the current filters.' }
-                $fresh = @($items | Where-Object { $script:Recent -notcontains $_.Key })
-                if (-not $fresh.Count) { $fresh = $items }
-                $pick = @($fresh) | Get-Random
-                Start-WallpaperApply -Item $pick -IsAuto $true
-                return
-            }
-
-            Clear-Grid
-            $script:CurrentItems = $items
-            foreach ($item in $items) { Add-ThumbItem $item }
-            if (-not $items.Count) {
-                $lblState.Text = 'No results matched the current filters.'
-            } else {
-                $filterNote = ''
-                if ($request.Provider -eq 'unsplash' -and $beforeFilter -ne $items.Count) {
-                    $filterNote = ' · {0} of {1} passed the local resolution filter' -f $items.Count, $beforeFilter
+    $type = [string]$message.type
+    $payload = $message.payload
+    try {
+        switch ($type) {
+            'hello' {
+                $script:UiReady = $true
+                Send-State
+                Send-WindowState
+                if ($SmokeTest) {
+                    $script:SmokeOk = $true
+                    $smokeTimer.Start()
+                    return
                 }
-                $lblState.Text = '{0} results · {1}{2} · click a thumbnail to apply' -f $items.Count, $request.Provider, $filterNote
+                Start-Search -Mode search
             }
-        } catch {
-            Write-AppLog ('Search processing failed. ' + $_.Exception.Message)
-            $lblState.Text = $prefix + ' failed: ' + $_.Exception.Message
-            if ($ForAuto) { Reset-AutoClock }
-        } finally {
-            if ($script:IsSearching) {
-                $script:IsSearching = $false
-                Update-InteractionState
+            'windowMinimize' { $form.WindowState = 'Minimized' }
+            'windowToggleMaximize' {
+                if ($form.WindowState -eq 'Maximized') { $form.WindowState = 'Normal' } else { $form.WindowState = 'Maximized' }
+                Send-WindowState
+            }
+            'windowClose' { $form.Close() }
+            'windowDrag' { [WindowDrag]::BeginDrag($form.Handle) }
+            'preview' {
+                if (-not $script:UiReady) { return }
+                Start-Preview -Id ([string]$payload.id)
+            }
+            'search' {
+                if (-not $script:UiReady) { return }
+                Update-FiltersFromUi $payload
+                $mode = if ([string]$payload.mode -eq 'random') { 'random' } else { 'search' }
+                Start-Search -Mode $mode
+            }
+            'apply' {
+                if (-not $script:UiReady) { return }
+                if ($script:IsSearching -or $script:IsApplying) { return }
+                $id = [string]$payload.id
+                if (-not $script:ItemsById.ContainsKey($id)) {
+                    Send-Status -Level error -Text '这张壁纸已不在当前结果中，请重新搜索。'
+                    return
+                }
+                Start-WallpaperApply -Item $script:ItemsById[$id] -IsAuto $false
+            }
+            'next' {
+                if (-not $script:UiReady) { return }
+                if ($script:IsSearching -or $script:IsApplying) { return }
+                Start-Search -Mode random -ForAuto
+            }
+            'setConfig' {
+                if (-not $script:UiReady) { return }
+                $mins = 30
+                try { $mins = [int]$payload.minutes } catch { $mins = [int]$script:Config.minutes }
+                $mins = [math]::Min(1440, [math]::Max(1, $mins))
+                $autoValue = [bool]$script:AutoOn
+                if ($null -ne $payload.auto) { $autoValue = [bool]$payload.auto }
+                $script:Config.minutes = $mins
+                $script:Config.auto = $autoValue
+                $script:AutoOn = $autoValue
+                Save-Config
+                if ($miPause) { $miPause.Text = if ($script:AutoOn) { 'Stop auto rotate' } else { 'Start auto rotate' } }
+                Reset-AutoClock
+                Send-State
+                if ($script:AutoOn) {
+                    Send-Status -Level success -Text ('已设置每 {0} 分钟自动轮换。' -f $mins)
+                } else {
+                    Send-Status -Level info -Text '自动轮换已暂停。'
+                }
+            }
+            'saveKey' {
+                if (-not $script:UiReady) { return }
+                $key = ([string]$payload.key).Trim()
+                if (-not $key) { Send-Status -Level error -Text 'API key 不能为空。'; return }
+                if ($key.Length -gt 200) { Send-Status -Level error -Text 'API key 过长，已拒绝保存。'; return }
+                $script:Secrets.wallhaven = $key
+                Save-Secrets
+                Send-State
+                Send-Status -Level success -Text 'Wallhaven API key 已加密保存。'
+            }
+            'clearKey' {
+                if (-not $script:UiReady) { return }
+                $script:Secrets.wallhaven = ''
+                Save-Secrets
+                Send-State
+                Send-Status -Level info -Text 'Wallhaven API key 已清除。'
+            }
+            'openExternal' {
+                $url = [string]$payload.url
+                if ($url -match '^https://wallhaven\.cc/') {
+                    Start-Process $url
+                }
             }
         }
-    } -OnError {
-        param($error, $context)
-        $request = $context.Request
-        $version = $context.Version
-        $prefix = $context.Prefix
-        $ForAuto = $context.ForAuto
-        if ($script:Exiting -or $version -ne $script:SearchVersion) { return }
-        $message = Get-FriendlyRequestError $error $request.Provider
-        Write-AppLog ('Search failed. ' + $message)
-        $lblState.Text = $prefix + ' failed: ' + $message
-        $script:IsSearching = $false
-        Update-InteractionState
-        if ($ForAuto) { Reset-AutoClock }
+    } catch {
+        Write-AppLog ('UI command failed (' + $type + '). ' + $_.Exception.Message)
+        Send-Status -Level error -Text ('操作失败：' + $_.Exception.Message)
     }
 }
 
-function Invoke-AutoRotate {
-    Start-Search -Mode Random -ForAuto
-}
-
-function Show-ApiKeyDialog {
-    $provider = $script:SourceCodes[$cmbSource.SelectedIndex]
-    $dialog = New-Object Windows.Forms.Form
-    $dialog.Text = if ($provider -eq 'unsplash') { 'Unsplash Access Key' } else { 'Wallhaven API Key' }
-    $dialog.ClientSize = [Drawing.Size]::new(520, 170)
-    $dialog.StartPosition = 'CenterParent'
-    $dialog.FormBorderStyle = 'FixedDialog'
-    $dialog.MaximizeBox = $false
-    $dialog.MinimizeBox = $false
-    $dialog.BackColor = $script:Colors.Panel
-    $dialog.ForeColor = $script:Colors.Text
-
-    $label = New-Object Windows.Forms.Label
-    $label.Size = [Drawing.Size]::new(480, 48)
-    $label.Location = [Drawing.Point]::new(18, 14)
-    $label.ForeColor = $script:Colors.Text
-    $label.Text = if ($provider -eq 'unsplash') {
-        'Enter your Unsplash Access Key. The existing key is never displayed.' + "`n" + 'Leave blank to keep it. Keys are encrypted for this Windows user.'
-    } else {
-        'Enter your Wallhaven API key. The existing key is never displayed.' + "`n" + 'Leave blank to keep it. Keys are encrypted for this Windows user.'
-    }
-    $text = New-Object Windows.Forms.TextBox
-    $text.Location = [Drawing.Point]::new(20, 70)
-    $text.Width = 480
-    $text.UseSystemPasswordChar = $true
-    $save = New-DarkButton 'Save key' 90 -Primary
-    $save.Location = [Drawing.Point]::new(216, 116)
-    $clear = New-DarkButton 'Clear key' 90
-    $clear.Location = [Drawing.Point]::new(314, 116)
-    $cancel = New-DarkButton 'Cancel' 82
-    $cancel.Location = [Drawing.Point]::new(412, 116)
-    $save.DialogResult = 'OK'
-    $clear.DialogResult = 'Yes'
-    $cancel.DialogResult = 'Cancel'
-    $dialog.AcceptButton = $save
-    $dialog.CancelButton = $cancel
-    [void]$dialog.Controls.Add($label)
-    [void]$dialog.Controls.Add($text)
-    [void]$dialog.Controls.Add($save)
-    [void]$dialog.Controls.Add($clear)
-    [void]$dialog.Controls.Add($cancel)
-    $result = $dialog.ShowDialog($form)
-    if ($result -eq 'Yes') {
-        $script:Secrets[$provider] = ''
-        Save-Secrets
-        $lblState.Text = "$provider API key cleared."
-    } elseif ($result -eq 'OK' -and $text.Text.Trim()) {
-        $script:Secrets[$provider] = $text.Text.Trim()
-        Save-Secrets
-        $lblState.Text = "$provider API key encrypted and saved."
-    }
-    $dialog.Dispose()
-}
-
-$btnSearch.add_Click({ Start-Search -Mode Search })
-$btnRandom.add_Click({ Start-Search -Mode Random })
-$btnNext.add_Click({ Invoke-AutoRotate })
-$miNext.add_Click({ Invoke-AutoRotate })
-$btnApply.add_Click({
+$script:AppIcon = $null
+$iconPath = Join-Path $PSScriptRoot 'WallpaperRotator.ico'
+if (Test-Path -LiteralPath $iconPath) {
     try {
-        Save-UiConfig
-        $script:AutoOn = [bool]$chkAuto.Checked
-        Reset-AutoClock
-        $lblState.Text = 'Interval set to {0} minute(s).' -f $script:Config.minutes
-    } catch { $lblState.Text = 'Settings could not be saved: ' + $_.Exception.Message }
-})
-$btnKey.add_Click({
-    try { Show-ApiKeyDialog } catch { $lblState.Text = 'Key could not be saved: ' + $_.Exception.Message }
-})
-$txtQuery.add_KeyDown({
-    param($sender, $eventArgs)
-    if ($eventArgs.KeyCode -eq 'Enter') {
-        $eventArgs.SuppressKeyPress = $true
-        Start-Search -Mode Search
+        $script:AppIcon = New-Object Drawing.Icon($iconPath)
+    } catch {
+        Write-AppLog ('Icon load failed: ' + $_.Exception.Message)
     }
-})
-$cmbSource.add_SelectedIndexChanged({
-    Save-UiConfig
-    Update-ProviderUi
-    Start-Search -Mode Search
-})
-foreach ($combo in @($cmbUsSize, $cmbUsQual)) {
-    $combo.add_SelectedIndexChanged({
-        Save-UiConfig
-        $lblState.Text = 'Unsplash output settings saved. New downloads will use this variant.'
+}
+
+$script:WindowActive = $false
+$form = [FramelessForm]::new()
+if ($script:AppIcon) { $form.Icon = $script:AppIcon }
+$form.Text = 'Wallpaper Rotator — Wallhaven'
+$form.ClientSize = [Drawing.Size]::new(1180, 780)
+$form.MinimumSize = [Drawing.Size]::new(1060, 640)
+$form.StartPosition = 'CenterScreen'
+$form.BackColor = [Drawing.Color]::FromArgb(11, 14, 19)
+$form.Font = [Drawing.Font]::new('Segoe UI', 9)
+
+$script:WebView = New-Object Microsoft.Web.WebView2.WinForms.WebView2
+$script:WebView.Dock = 'Fill'
+$script:WebView.DefaultBackgroundColor = [Drawing.Color]::FromArgb(11, 14, 19)
+$form.Controls.Add($script:WebView)
+
+$autoTimer = New-Object Windows.Forms.Timer
+$autoTimer.Interval = [int]$script:Config.minutes * 60000
+$initTimer = New-Object Windows.Forms.Timer
+$initTimer.Interval = 60
+$smokeTimer = New-Object Windows.Forms.Timer
+$smokeTimer.Interval = 600
+
+$tray = $null
+$menu = $null
+if (-not $SmokeTest) {
+    $tray = New-Object Windows.Forms.NotifyIcon
+    $tray.Icon = if ($script:AppIcon) { $script:AppIcon } else { [Drawing.SystemIcons]::Application }
+    $tray.Text = 'Wallpaper Rotator'
+    $tray.Visible = $true
+    $menu = New-Object Windows.Forms.ContextMenuStrip
+    $miShow = $menu.Items.Add('Open')
+    $miNext = $menu.Items.Add('Next wallpaper')
+    $miPause = $menu.Items.Add('Stop auto rotate')
+    $miExit = $menu.Items.Add('Exit')
+    $tray.ContextMenuStrip = $menu
+    if (-not $script:AutoOn) { $miPause.Text = 'Start auto rotate' }
+
+    $miShow.add_Click({ $form.Show(); $form.WindowState = 'Normal'; $form.Activate() })
+    $tray.add_DoubleClick({ $form.Show(); $form.WindowState = 'Normal'; $form.Activate() })
+    $miNext.add_Click({
+        if (-not $script:IsSearching -and -not $script:IsApplying) { Start-Search -Mode random -ForAuto }
+    })
+    $miPause.add_Click({
+        $script:AutoOn = -not $script:AutoOn
+        $script:Config.auto = $script:AutoOn
+        Save-Config
+        $miPause.Text = if ($script:AutoOn) { 'Stop auto rotate' } else { 'Start auto rotate' }
+        Reset-AutoClock
+        Send-State
+        if ($script:AutoOn) {
+            Send-Status -Level info -Text ('已恢复自动轮换，每 {0} 分钟一次。' -f $script:Config.minutes)
+        } else {
+            Send-Status -Level info -Text '自动轮换已暂停。'
+        }
+    })
+    $miExit.add_Click({
+        $script:Exiting = $true
+        $script:SearchVersion++
+        $autoTimer.Stop()
+        $tray.Visible = $false
+        $form.Close()
     })
 }
-$chkAuto.add_CheckedChanged({
-    $script:AutoOn = [bool]$chkAuto.Checked
-    $script:Config.auto = $script:AutoOn
-    Save-UiConfig
-    $miPause.Text = if ($script:AutoOn) { 'Stop auto rotate' } else { 'Start auto rotate' }
-    Reset-AutoClock
+
+function Wait-UiTask {
+    param($Task)
+    while (-not $Task.IsCompleted) {
+        [Windows.Forms.Application]::DoEvents()
+        Start-Sleep -Milliseconds 10
+    }
+    if ($Task.IsFaulted) { throw $Task.Exception.GetBaseException() }
+    if ($Task.IsCanceled) { throw '操作已取消。' }
+    return $Task.Result
+}
+
+function Get-WebView2BrowserFolder {
+    $envFolder = [Environment]::GetEnvironmentVariable('WEBVIEW2_BROWSER_EXECUTABLE_FOLDER')
+    if ($envFolder -and (Test-Path -LiteralPath (Join-Path $envFolder 'msedgewebview2.exe'))) { return $envFolder }
+
+    $roots = [System.Collections.Generic.List[string]]::new()
+    $x86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+    if ($x86) { $roots.Add((Join-Path $x86 'Microsoft\EdgeWebView\Application')) }
+    if ($env:ProgramFiles) { $roots.Add((Join-Path $env:ProgramFiles 'Microsoft\EdgeWebView\Application')) }
+    if ($env:LOCALAPPDATA) { $roots.Add((Join-Path $env:LOCALAPPDATA 'Microsoft\EdgeWebView\Application')) }
+
+    $found = @()
+    foreach ($root in $roots) {
+        if (-not (Test-Path -LiteralPath $root)) { continue }
+        foreach ($dir in Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue) {
+            if ($dir.Name -notmatch '^\d+(\.\d+)+') { continue }
+            if (Test-Path -LiteralPath (Join-Path $dir.FullName 'msedgewebview2.exe')) { $found += $dir }
+        }
+    }
+    if (-not $found.Count) { return $null }
+    return ($found | Sort-Object { try { [version]$_.Name } catch { [version]'0.0.0.0' } } | Select-Object -Last 1).FullName
+}
+
+function Initialize-WebView {
+    try {
+        $userData = Join-Path $env:LOCALAPPDATA 'WallpaperRotator\WebView2'
+        New-Item -ItemType Directory -Force -Path $userData | Out-Null
+        $browserFolder = Get-WebView2BrowserFolder
+        if ($browserFolder) {
+            $options = [Microsoft.Web.WebView2.Core.CoreWebView2EnvironmentOptions]::new()
+            $environment = Wait-UiTask ([Microsoft.Web.WebView2.Core.CoreWebView2Environment]::CreateAsync($browserFolder, $userData, $options))
+        } else {
+            $environment = Wait-UiTask ([Microsoft.Web.WebView2.Core.CoreWebView2Environment]::CreateAsync($userData))
+        }
+        [void](Wait-UiTask ($script:WebView.EnsureCoreWebView2Async($environment)))
+        $core = $script:WebView.CoreWebView2
+        $script:UiCore = $core
+
+        $settings = $core.Settings
+        $settings.IsStatusBarEnabled = $false
+        $settings.IsZoomControlEnabled = $false
+        $settings.IsSwipeNavigationEnabled = $false
+        $settings.AreDevToolsEnabled = $true
+
+        $core.add_WebMessageReceived({ param($sender, $eventArgs) Handle-UiMessageJson $eventArgs.WebMessageAsJson })
+        $core.add_ContextMenuRequested({
+            param($sender, $eventArgs)
+            if ($eventArgs.ContextMenuTarget.IsEditable) { return }
+            $eventArgs.Handled = $true
+        })
+
+        [void]$core.SetVirtualHostNameToFolderMapping('cache.wallpaperrotator.local', $script:CacheDir, [Microsoft.Web.WebView2.Core.CoreWebView2HostResourceAccessKind]::Allow)
+
+        $devUrl = [Environment]::GetEnvironmentVariable('WALLPAPER_ROTATOR_UI_URL')
+        if ($devUrl) {
+            $script:WebView.Source = [Uri]$devUrl
+        } else {
+            $distDir = Join-Path $PSScriptRoot 'ui\dist'
+            if (-not (Test-Path -LiteralPath (Join-Path $distDir 'index.html'))) {
+                throw ('UI build not found: ' + $distDir + '. Run npm run build inside ui\.')
+            }
+            [void]$core.SetVirtualHostNameToFolderMapping('app.wallpaperrotator.local', $distDir, [Microsoft.Web.WebView2.Core.CoreWebView2HostResourceAccessKind]::Allow)
+            $script:WebView.Source = [Uri]'https://app.wallpaperrotator.local/index.html'
+        }
+
+        if ($SmokeTest) {
+            $core.add_NavigationCompleted({
+                param($sender, $eventArgs)
+                if (-not $eventArgs.IsSuccess) {
+                    [Console]::Out.WriteLine('SMOKE_FAIL navigation ' + $eventArgs.WebErrorStatus)
+                    $script:Exiting = $true
+                    $form.Close()
+                }
+            })
+        }
+    } catch {
+        if ($SmokeTest) { [Console]::Out.WriteLine('SMOKE_FAIL ' + $_.Exception.Message) }
+        else { [Windows.Forms.MessageBox]::Show('WebView2 初始化失败：' + $_.Exception.Message, 'Wallpaper Rotator', 'OK', 'Error') | Out-Null }
+        $script:Exiting = $true
+        $form.Close()
+    }
+}
+
+$initTimer.add_Tick({
+    $initTimer.Stop()
+    Initialize-WebView
 })
-$miPause.add_Click({
-    $chkAuto.Checked = -not $chkAuto.Checked
-})
-$miShow.add_Click({ $form.Show(); $form.WindowState = 'Normal'; $form.Activate() })
-$tray.add_DoubleClick({ $form.Show(); $form.WindowState = 'Normal'; $form.Activate() })
-$miExit.add_Click({
+
+$smokeTimer.add_Tick({
+    $smokeTimer.Stop()
+    if ($script:SmokeOk -and $script:UiCore) {
+        [Console]::Out.WriteLine('SMOKE_OK webview=1 uiReady=1')
+        $script:SmokeExitCode = 0
+    } else {
+        [Console]::Out.WriteLine('SMOKE_FAIL ui handshake')
+        $script:SmokeExitCode = 1
+    }
     $script:Exiting = $true
-    $script:SearchVersion++
-    $script:ThumbVersion++
-    $autoTimer.Stop()
-    $tickTimer.Stop()
-    $tray.Visible = $false
     $form.Close()
 })
-$autoTimer.add_Tick({ Invoke-AutoRotate })
-$tickTimer.add_Tick({
-    if (-not $script:AutoOn) {
-        $lblNext.Text = 'Auto rotate paused'
-    } else {
-        $lblNext.Text = 'Next auto change in ' + (Format-TimeLeft ($script:NextAt - [datetime]::Now))
-    }
+
+$autoTimer.add_Tick({ Start-Search -Mode random -ForAuto })
+
+# The EXE launcher starts PowerShell with a hidden startup window; force the real window visible.
+$form.add_Load({ [WindowDrag]::ForceShow($form.Handle) })
+
+$form.add_Resize({ Send-WindowState })
+$form.add_Activated({
+    $script:WindowActive = $true
+    Send-WindowState
 })
+$form.add_Deactivate({
+    $script:WindowActive = $false
+    Send-WindowState
+})
+
 $form.add_Shown({
     $workingArea = [Windows.Forms.Screen]::FromControl($form).WorkingArea
     $form.Width = [math]::Min($form.Width, [int]($workingArea.Width * 0.92))
@@ -753,28 +923,34 @@ $form.add_Shown({
         $workingArea.Left + [int](($workingArea.Width - $form.Width) / 2),
         $workingArea.Top + [int](($workingArea.Height - $form.Height) / 2)
     )
-    Update-ProviderUi
-    Start-Search -Mode Search
+    $initTimer.Start()
 })
+
 $form.add_FormClosing({
     param($sender, $eventArgs)
     if (-not $script:Exiting) {
         $eventArgs.Cancel = $true
         $form.Hide()
-        $tray.ShowBalloonTip(1500, 'Wallpaper Rotator', 'Still running in the tray.', 'None')
+        if ($tray) { $tray.ShowBalloonTip(1500, 'Wallpaper Rotator', '仍在托盘运行，右键托盘图标可退出。', 'None') }
     }
 })
 
-Update-ProviderUi
 Reset-AutoClock
-$tickTimer.Start()
 [Windows.Forms.Application]::Run($form)
 
+$script:Exiting = $true
 $autoTimer.Dispose()
-$tickTimer.Dispose()
-$tray.Dispose()
-$menu.Dispose()
-$tips.Dispose()
+$initTimer.Dispose()
+$smokeTimer.Dispose()
+if ($tray) { $tray.Dispose() }
+if ($menu) { $menu.Dispose() }
+if ($script:WebView) {
+    try { $script:WebView.Dispose() } catch { }
+}
 $form.Dispose()
-$script:AppMutex.ReleaseMutex()
+try { $script:AppMutex.ReleaseMutex() } catch { }
 $script:AppMutex.Dispose()
+
+if ($SmokeTest) {
+    if ($script:SmokeOk -and $script:UiCore) { exit 0 } else { exit 1 }
+}
